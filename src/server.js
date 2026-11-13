@@ -20,12 +20,23 @@ const { isConfigured: sheetsConfigured } = require('./services/sheetsClient');
 
 const app = express();
 
+// Extra website addresses allowed to call this API, comma-separated, set as
+// the ALLOWED_ORIGINS environment variable (e.g. the CRM's new address after
+// moving the frontend to another host):
+//   ALLOWED_ORIGINS=https://crm.example.com,https://my-crm.pages.dev
+// Optional: when it is not set, only the original rules below apply.
+const extraAllowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
 app.use(cors({
   origin: (origin, callback) => {
     if (!origin) return callback(null, true); // allow non-browser requests (e.g. health checks)
     const allowed =
       origin === 'http://localhost:5173' ||
-      /^https:\/\/crm-crm-frontend[a-z0-9-]*\.vercel\.app$/.test(origin);
+      /^https:\/\/crm-crm-frontend[a-z0-9-]*\.vercel\.app$/.test(origin) ||
+      extraAllowedOrigins.includes(origin);
     callback(null, allowed);
   },
   credentials: true
