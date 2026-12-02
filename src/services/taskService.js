@@ -6,6 +6,7 @@ const { query, withTransaction } = require('../db/pool');
 const { generateTaskUid } = require('../utils/taskUid');
 const { todayIST } = require('../utils/date');
 const activityService = require('./activityService');
+const rosterService = require('./rosterService');
 
 const WORKING_STATUS = 'Working On';
 
@@ -388,14 +389,61 @@ async function deleteTask(taskId) {
  * older in-progress task never silently disappears from someone's view
  * mid-work (which would also break the break-blocking logic in Item 5/6).
  */
+const DAY_FORMAT = /^\d{4}-\d{2}-\d{2}$/;
+
+function isRealDayString(value) {
+  if (!DAY_FORMAT.test(value)) return false;
+  const d = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+
+/**
+ * Optional Assign Date range for the Master dashboard, read from the
+ * request query (?from=YYYY-MM-DD&to=YYYY-MM-DD, either may be left out).
+ * Returns null when no range was asked for (everything then works exactly
+ * as it always has) and throws a 400 error for a malformed date.
+ */
+function parseAssignDateRange(query = {}) {
+  const from = query.from ? String(query.from) : '';
+  const to = query.to ? String(query.to) : '';
+  [from, to].forEach((v) => {
+    if (v && !isRealDayString(v)) {
+      throw Object.assign(new Error('Invalid date. Use YYYY-MM-DD.'), { statusCode: 400 });
+    }
+  });
+  return from || to ? { from, to } : null;
+}
+
+// SQL fragment "and t.assign_date >= $n and t.assign_date <= $m" (both ends
+// inclusive); pushes the values onto `params`. A reversed range is swapped.
+function assignDateClause(range, params, alias = 't') {
+  let { from, to } = range;
+  if (from && to && from > to) [from, to] = [to, from];
+  let sql = '';
+  if (from) {
+    params.push(from);
+    sql += ` and ${alias}.assign_date >= $${params.length}`;
+  }
+  if (to) {
+    params.push(to);
+    sql += ` and ${alias}.assign_date <= $${params.length}`;
+  }
+  return sql;
+}
+
 function monthScopeClause(isMaster, alias = 't') {
   if (isMaster) return '';
   return `and ((${alias}.created_at at time zone 'Asia/Kolkata') >= date_trunc('month', now() at time zone 'Asia/Kolkata') or ${alias}.status = 'Working On')`;
 }
 
-async function getSummary(userId, isMaster) {
+async function getSummary(userId, isMaster, range = null) {
   const whereClause = userId ? 'where t.assigned_user_id = $1' : 'where true';
   const params = userId ? [userId] : [];
+  // With no range this is the original month scope, unchanged. With a range
+  // (Master dashboard date filter) the counts cover tasks whose Assign Date
+  // falls in that range instead; the working-time figures below are always
+  // "today" and are not affected.
+  const scopeClause = range ? assignDateClause(range, params) : monthScopeClause(isMaster);
   const { rows } = await query(
     `select
        count(*) as total,
@@ -406,7 +454,7 @@ async function getSummary(userId, isMaster) {
        count(*) filter (where status = 'Open') as open
      from tasks t
      ${whereClause}
-     ${monthScopeClause(isMaster)}`,
+     ${scopeClause}`,
     params
   );
   const row = rows[0];
@@ -598,7 +646,8 @@ module.exports = {
   getScheduledCalls,
   getAllUsersThisMonthSummary,
   getTeamActivityOverview,
-  getCategoryBreakdown
+  getCategoryBreakdown,
+  parseAssignDateRange
 };
 
 /**
@@ -634,7 +683,14 @@ async function setScheduledCall(taskId, callDate, callTime) {
  * new, separate query so nothing about that existing behavior changes;
  * it only powers this one new "All This Month Tasks" view.
  */
-async function getAllUsersThisMonthSummary() {
+async function getAllUsersThisMonthSummary(range = null) {
+  // No range: the original "this month" view, exactly as before. With a
+  // range (date filter): every task whose Assign Date is in that range.
+  const params = [];
+  const scope = range
+    ? `where true${assignDateClause(range, params)}`
+    : `where (t.created_at at time zone 'Asia/Kolkata') >= date_trunc('month', now() at time zone 'Asia/Kolkata')
+        or t.status = 'Working On'`;
   const { rows } = await query(
     `select
        count(*) as total,
@@ -644,13 +700,16 @@ async function getAllUsersThisMonthSummary() {
        count(*) filter (where status = 'Done') as done,
        count(*) filter (where status = 'Open') as open
      from tasks t
-     where (t.created_at at time zone 'Asia/Kolkata') >= date_trunc('month', now() at time zone 'Asia/Kolkata')
-        or t.status = 'Working On'`
+     ${scope}`,
+    params
   );
   const row = rows[0];
 
+  const callParams = [];
+  const callRange = range ? assignDateClause(range, callParams) : '';
   const { rows: callRows } = await query(
-    `select count(*) as total from tasks where scheduled_call_at is not null`
+    `select count(*) as total from tasks t where t.scheduled_call_at is not null${callRange}`,
+    callParams
   );
 
   return {
@@ -675,9 +734,9 @@ async function getAllUsersThisMonthSummary() {
  * new piece here is "currently logged in right now", a simple direct
  * check against today's login sessions.
  */
-async function getTeamActivityOverview() {
+async function getTeamActivityOverview(range = null) {
   const { rows: users } = await query(
-    `select id, full_name from users where role != 'master' order by full_name asc`
+    `select id, full_name, username from users where role != 'master' order by full_name asc`
   );
 
   const today = todayIST();
@@ -704,18 +763,29 @@ async function getTeamActivityOverview() {
   // Reassigned = tasks created via Reassign Task whose Assign Date is today
   // (IST). One grouped query for the whole team; it only reads, and does not
   // feed into Done/Working/Pending/Open/Total, which are unchanged.
+  // (With a date filter, "Reassigned" counts those whose Assign Date is in
+  // the chosen range instead of just today.)
+  const reassignedParams = [];
+  const reassignedScope = range
+    ? assignDateClause(range, reassignedParams)
+    : (reassignedParams.push(today), ' and t.assign_date = $1');
   const { rows: reassignedRows } = await query(
-    `select assigned_user_id, count(*)::int as cnt
-     from tasks
-     where is_reassigned = true and assign_date = $1
-     group by assigned_user_id`,
-    [today]
+    `select t.assigned_user_id, count(*)::int as cnt
+     from tasks t
+     where t.is_reassigned = true${reassignedScope}
+     group by t.assigned_user_id`,
+    reassignedParams
   );
   const reassignedByUser = new Map(reassignedRows.map((r) => [r.assigned_user_id, r.cnt]));
 
+  // Next-3-days availability from the team roster sheet (tomorrow + the next
+  // two days). Purely additive: null when the roster is not switched on or
+  // cannot be read, in which case no dots are shown and nothing else changes.
+  const availabilityByUser = await rosterService.getAvailability(users, rosterService.upcomingDayKeys(today, 3));
+
   const rows = await Promise.all(
     users.map(async (u) => {
-      const summary = await getSummary(u.id, false);
+      const summary = await getSummary(u.id, false, range);
       const todaySummary = await activityService.getTodayWorkingSummary(u.id, null);
       return {
         userId: u.id,
@@ -729,7 +799,8 @@ async function getTeamActivityOverview() {
         reassigned: reassignedByUser.get(u.id) || 0,
         total: summary.total,
         todaysWorkingSeconds: todaySummary.workingSeconds,
-        totalWorkingSeconds: summary.totalWorkingSeconds
+        totalWorkingSeconds: summary.totalWorkingSeconds,
+        ...(availabilityByUser ? { availability: availabilityByUser.get(u.id) || [] } : {})
       };
     })
   );
@@ -744,8 +815,14 @@ async function getTeamActivityOverview() {
  * Each cell needs both a total and a done count, so callers can render
  * it as "total/done".
  */
-async function getCategoryBreakdown() {
+async function getCategoryBreakdown(range = null) {
   const categories = ['Recipe & Material', 'Raw material', 'Other'];
+  const params = [categories];
+  // No range: the original "this month" scope. With a range: Assign Date.
+  const scope = range
+    ? assignDateClause(range, params)
+    : `and ((t.created_at at time zone 'Asia/Kolkata') >= date_trunc('month', now() at time zone 'Asia/Kolkata')
+            or t.status = 'Working On')`;
 
   const { rows } = await query(
     `select
@@ -758,12 +835,11 @@ async function getCategoryBreakdown() {
      left join tasks t
        on t.assigned_user_id = u.id
        and t.related_to = any($1)
-       and ((t.created_at at time zone 'Asia/Kolkata') >= date_trunc('month', now() at time zone 'Asia/Kolkata')
-            or t.status = 'Working On')
+       ${scope}
      where u.role != 'master'
      group by u.id, u.full_name, t.related_to
      order by u.full_name asc`,
-    [categories]
+    params
   );
 
   const byUser = new Map();

@@ -292,9 +292,10 @@ router.get('/scheduled-calls', async (req, res) => {
 /** GET /api/admin/tasks-summary-all-month - Master Dashboard item 1. */
 router.get('/tasks-summary-all-month', async (req, res) => {
   try {
-    const summary = await taskService.getAllUsersThisMonthSummary();
+    const summary = await taskService.getAllUsersThisMonthSummary(taskService.parseAssignDateRange(req.query));
     res.json(summary);
   } catch (err) {
+    if (err.statusCode === 400) return res.status(400).json({ error: err.message });
     console.error('Get all-users-this-month summary error:', err);
     res.status(500).json({ error: 'Failed to load summary.' });
   }
@@ -303,9 +304,10 @@ router.get('/tasks-summary-all-month', async (req, res) => {
 /** GET /api/admin/team-activity - Master Dashboard item 2. */
 router.get('/team-activity', async (req, res) => {
   try {
-    const rows = await taskService.getTeamActivityOverview();
+    const rows = await taskService.getTeamActivityOverview(taskService.parseAssignDateRange(req.query));
     res.json(rows);
   } catch (err) {
+    if (err.statusCode === 400) return res.status(400).json({ error: err.message });
     console.error('Get team activity overview error:', err);
     res.status(500).json({ error: 'Failed to load team activity.' });
   }
@@ -314,13 +316,13 @@ router.get('/team-activity', async (req, res) => {
 /** GET /api/admin/category-breakdown - Master Dashboard item 3. */
 router.get('/category-breakdown', async (req, res) => {
   try {
-    const rows = await taskService.getCategoryBreakdown();
+    const rows = await taskService.getCategoryBreakdown(taskService.parseAssignDateRange(req.query));
     res.json(rows);
   } catch (err) {
+    if (err.statusCode === 400) return res.status(400).json({ error: err.message });
     console.error('Get category breakdown error:', err);
     res.status(500).json({ error: 'Failed to load category breakdown.' });
   }
 });
 
 module.exports = router;
-
